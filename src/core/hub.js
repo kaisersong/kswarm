@@ -120,7 +120,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   const collaboration = createProjectCollaboration({
     projects, boards,
     create: input => createProjectValidated(input, null, null),
-    plan: (id, taskId, alternatives) => buildDispatchPlan(id, { taskId, alternatives }),
+    plan: (id, taskId, alternatives, readOnlyProbe) => buildDispatchPlan(id, { taskId, alternatives, readOnlyProbe }),
     confirm: handleMarkDone,
     submit: (task, claim, result) => {
       // This path accepts digests only, never an arbitrary path from a remote
@@ -134,14 +134,14 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
         requireFact(transition.ok, transition.error);
       }
     },
-    reviews: guard => reviewAuthority(guard, { workflowRuns, finalDeliverables, reviewConditions }),
+    reviews: guard => reviewAuthority(guard, { workflowRuns, finalDeliverables, reviewConditions, recheckFile: rerunFinalDeliverableChecks }),
   });
   function changeCollaboration(id, action, creation = false) {
     const scope = { type: 'project', projectId: id };
     return withActivityBudget(creation ? 'createProject' : 'serverProjectState', scope, () => {
       const result = action();
       if (result.ok && !result.duplicate) {
-        if (!creation) eventLog.emit('collaboration.updated', { projectId: id, action: result.receipt.action, revision: result.receipt.revision });
+        if (!creation && result.receipt.action !== 'seal') eventLog.emit('collaboration.updated', { projectId: id, action: result.receipt.action, revision: result.receipt.revision });
         persistState(scope);
       }
       return result;
@@ -528,11 +528,20 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
         evaluationSourceArtifact: serviceFacts.evaluationSourceArtifact,
       };
     }
+    let agentProfiles = getProjectAgentProfiles(project);
+    if (claim?.readOnlyProbe) {
+      // Broker presence describes the ordinary runtime. A separately attested
+      // read-only host is eligible only for this exact member and request.
+      const profile = agentProfiles.find(p => p.id === claim.readOnlyProbe.agentId
+        && p.runtimeSource === 'desktop-agent-runtime' && !p.archivedAt);
+      requireFact(profile, 'collaboration_desktop_agent_required');
+      agentProfiles = [{ ...profile, status: 'idle', runtimeHealth: { state: 'healthy' } }];
+    }
     return planDispatch({
       projectId,
       tasks,
       allActiveTasks: getActiveTasksAcrossLiveProjects(),
-      agentProfiles: getProjectAgentProfiles(project),
+      agentProfiles,
       ...(claim ? { claim } : {}),
       agentConcurrency: typeof runtimeInstanceAllocator?.getAgentConcurrency === 'function'
         ? runtimeInstanceAllocator.getAgentConcurrency()
@@ -575,7 +584,8 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     for (const [projectId, board] of boards.entries()) {
       if (isLiveProject(projects.get(projectId))) liveBoards.set(projectId, board);
     }
-    return getActiveTasksAcrossBoards(liveBoards);
+    return getActiveTasksAcrossBoards(liveBoards).filter(task =>
+      !collaboration.readOnlyLeaseEnded(task.projectId, task.id));
   }
 
   function isLiveProject(project) {
@@ -2512,6 +2522,9 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     }
     const preflight = preflightFinalDeliverableApproval(finalDeliverable);
     if (!preflight.ok) return preflight;
+    if (!collaboration.allowsApproval(projectId, deliverableId, preflight.serviceComputedHash)) {
+      return { ok: false, error: 'collaboration_artifact_changed' };
+    }
 
     // design §8.3 步骤 1-2：schema v2 项目额外要求通过 evaluatePreApprovalPrerequisites
     // 产出的不可变 projectGateSnapshot，写入 reviewGateDecision.projectGateSnapshotRef。
@@ -2567,7 +2580,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     // 改变已批准 bytes；serviceComputedHash 已经在上面通过 preflight 用工作
     // 文件计算过，frozen 副本的 reopen rehash 必须与它一致，否则视为写入
     // 异常，fail closed（不能把批准绑定到写入失败/内容不一致的 frozen 文件）。
-    if (project.executionGateSchemaVersion === 2 && finalDeliverable.kind !== 'none' && finalDeliverable.artifactRef?.path) {
+    if ((project.executionGateSchemaVersion === 2 || collaboration.has(projectId)) && finalDeliverable.kind !== 'none' && finalDeliverable.artifactRef?.path) {
       const workspaceRootForFreeze = finalDeliverable.artifactRef.workspacePath
         || readWorkflowString(project.workFolder)
         || readWorkflowString(project.workspacePath);
@@ -3108,6 +3121,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   function handleSuspendActiveRuns(now = Date.now()) {
     let suspended = 0;
     for (const [projectId, board] of boards) {
+      if (collaboration.has(projectId)) continue;
       const project = projects.get(projectId);
       if (project && project.status !== 'active') continue;
       for (const task of board.getAllTasks()) {
@@ -3123,7 +3137,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   function handleResumeSuspendedRuns({ sleptMs = 0, leaseTimeoutMs = 600_000 } = {}) {
     let resumed = 0;
     for (const [projectId,board] of boards.entries()) {
-      if (projects.get(projectId)?.requiredProtocol === 'room_workspace_v1') continue;
+      if (collaboration.has(projectId) || projects.get(projectId)?.requiredProtocol === 'room_workspace_v1') continue;
       for (const task of board.getAllTasks()) {
         if (!task.suspendedAt) continue;
         const result = board.refreshLeaseForResume(task.id, { leaseTimeoutMs });
@@ -6337,6 +6351,10 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
                 bumpProjectRevision(project, name);
               }
             }
+            if (targetId) collaboration.changed(targetId);
+            else if (name === 'invalidateTeamPlansForAgent') {
+              for (const projectId of projects.keys()) collaboration.changed(projectId);
+            }
             persistState(resolveMutationScope(name, args, persistenceLookups));
             return result;
           } finally { context.active = false; }
@@ -6355,7 +6373,8 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     ...persisted,
     createCollaborationProject: (body, ctx) => changeCollaboration(collaborationProjectId(body), () => collaboration.provision(body, ctx), true),
     updateCollaboration: (id, req, ctx) => changeCollaboration(id, () => collaboration.update(id, req, ctx)),
-    getCollaboration: collaboration.get,
+    getCollaboration: id => getPersistenceHealth().status === 'failed'
+      ? { ok: false, error: 'collaboration_unavailable' } : collaboration.get(id),
     hasCollaboration: collaboration.has,
     getProject,
     mutateProjectState(projectId, action) {

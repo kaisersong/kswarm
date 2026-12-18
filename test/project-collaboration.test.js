@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createHub } from '../src/core/hub.js';
 
 const ctx = { requestSource: 'user', transport: 'desktop_ipc', actorId: 'desktop-main' };
@@ -38,7 +38,7 @@ function fixture(t, options = {}) {
     ok('activate');
     return taskIds;
   };
-  return { id, snapshot, run, ok, setup, get hub() { return h; }, reopen() { h.closePersistence(); h = open(); } };
+  return { root, id, snapshot, run, ok, setup, get hub() { return h; }, reopen() { h.closePersistence(); h = open(); } };
 }
 const claimBody = (taskId, agentId) => ({
   taskId, agentId, inputDigest, endpointId: agentId + '-endpoint', bindingVersion: 1, amount: { calls: 1 }, reservationId: randomUUID(),
@@ -170,5 +170,202 @@ test('collaboration endpoint requires host token and rejects forged source, dupl
   assert.ok(one.ok, JSON.stringify(one));
   assert.equal((await http(path, configure)).duplicate, true);
   assert.equal((await http('/projects')).projects[0].collaborationV1, undefined);
+  assert.equal((await http('/projects/' + created.project.id, undefined, false)).status, 401);
+  assert.equal((await http('/projects', undefined, false)).projects.length, 0);
+  const requests = ['one','two'].map(reservationId => body(one.collaboration, 'reserve',
+    { purpose: 'work', reservationId, amount: { calls: 1 } }));
+  const responses = await Promise.all(requests.map(request => http(path, request)));
+  assert.equal(responses.filter(result => result.ok).length, 1);
+  assert.equal(responses.find(result => !result.ok).error, 'collaboration_revision_conflict');
   assert.equal((await http('/projects/' + created.project.id + '/retry-plan', {})).status, 409);
 }, { timeout: 15000 });
+
+const qa = { agentId: 'qa', endpointId: 'qa-mac', modelFamily: 'alpha', required: true };
+const second = { agentId: 'design', endpointId: 'dev-linux', modelFamily: 'beta', required: true };
+const third = { agentId: 'po', endpointId: 'dev-linux', modelFamily: 'alpha', required: false };
+const answer = (seat, extras = {}) => ({
+  ...seat, inputDigest, candidateDigest, verdict: 'pass', evidenceDigest, readDigest: 'b'.repeat(64),
+  isolated: true, issues: [], ...extras,
+});
+
+test('Q01/Q02 no pre-reveal ballot leak, missing seats and same family fail closed, independent of response order', t => {
+  const s = fixture(t);
+  s.ok('configure', { ...settings(), mode: 'independent', reviewers: [third, qa, second], minIndependent: 2 });
+  assert.equal(s.run('seal', answer({ ...qa, endpointId: 'fake' })).error, 'collaboration_identity_mismatch');
+  const privateDigest = 'c'.repeat(64);
+  const first = s.ok('seal', answer(third, { evidenceDigest: privateDigest }));
+  s.ok('seal', answer(qa));
+  assert.equal(s.run('seal', answer(qa)).error, 'collaboration_seat_closed');
+  assert.equal(s.run('reveal').error, 'collaboration_required_reviewer_missing');
+  s.reopen();
+  const snapshot = s.snapshot();
+  assert.equal(snapshot.submittedCount, 2);
+  assert.equal(snapshot.ballots, undefined);
+  for (const data of [first, snapshot, s.hub.listProjects(), s.hub.getProject(s.id),
+    s.hub.getProjectActivity(s.id), s.hub.getEventLog().getEvents(), s.hub.listProjectWorkflowRuns(s.id)]) {
+    assert.equal(JSON.stringify(data).includes(privateDigest), false);
+  }
+  s.ok('seal', answer(second));
+  const shown = s.ok('reveal').collaboration;
+  assert.equal(shown.independentCount, 2);
+  assert.deepEqual(shown.ballots.filter(b => b.eligible).map(b => b.agentId), ['design', 'qa']);
+  s.ok('accept', { candidateDigest });
+  s.reopen();
+  assert.equal(s.snapshot().accepted, true);
+  assert.equal(s.hub.getWorkflowRun(s.snapshot().reviewWorkflowId).status, 'completed');
+  const family = { ...second, modelFamily: 'ALPHA' };
+  s.ok('configure', { mode: 'independent', inputDigest, candidateDigest, producerId: 'dev',
+    reviewers: [qa, family], changeDigest: evidenceDigest });
+  s.ok('seal', answer(qa));
+  s.ok('seal', answer(family));
+  assert.equal(s.run('reveal').error, 'collaboration_quorum_missing');
+});
+
+test('Q03 disqualifying a seat cannot erase critical counterexamples or skip cross-examination', t => {
+  const s = fixture(t);
+  const issue = { id: 'broken', digest: 'b'.repeat(64), critical: true };
+  s.ok('configure', { ...settings(), mode: 'adversarial', reviewers: [qa, second, third] });
+  s.ok('seal', answer(third, { issues: [issue], verdict: 'reject' }));
+  s.ok('seal', answer(second));
+  s.ok('seal', answer(qa));
+  s.ok('disqualify', { agentId: 'po', evidenceDigest });
+  const status = s.ok('reveal').collaboration;
+  assert.equal(status.issues[0].id, issue.id);
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_challenge_required');
+  assert.equal(s.run('challenge', { agentId: 'po', targetAgentId: 'qa', evidenceDigest }).ok, false);
+  s.ok('challenge', { agentId: 'design', targetAgentId: 'qa', evidenceDigest });
+  s.ok('challenge', { agentId: 'qa', targetAgentId: 'design', evidenceDigest });
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_issue_pending');
+  assert.equal(s.run('resolve', { issueId: 'broken', reviewerId: 'qa', decision: 'refuted', evidenceDigest }).ok, false);
+  // Neither eligible challenger is independent of the disqualified source.
+  // Restart with an independent source and verify the issue survives.
+  const fresh = { ...second, endpointId: 'different', modelFamily: 'gamma' };
+  s.ok('configure', { mode: 'adversarial', inputDigest, candidateDigest, producerId: 'dev',
+    reviewers: [qa, fresh], changeDigest: evidenceDigest });
+  s.ok('seal', answer(qa));
+  s.ok('seal', answer(fresh));
+  s.ok('reveal');
+  s.ok('challenge', { agentId: 'design', targetAgentId: 'qa', evidenceDigest });
+  s.ok('challenge', { agentId: 'qa', targetAgentId: 'design', evidenceDigest });
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_issue_pending');
+  s.ok('resolve', { issueId: 'broken', reviewerId: 'design', decision: 'refuted', evidenceDigest });
+  assert.equal(s.ok('accept', { candidateDigest }).collaboration.accepted, true);
+});
+
+test('Q04/Q05/Q06 single-seat division acceptance binds digest, actual effect permit and atomic scope checks', t => {
+  const s = fixture(t);
+  s.ok('configure', { ...settings(), reviewers: [qa], minIndependent: 1 });
+  s.ok('seal', answer(qa));
+  s.ok('reveal');
+  const effect = { effectKey: 'local-commit', payloadDigest: 'f'.repeat(64), candidateDigest };
+  assert.equal(s.run('beginEffect', effect).error, 'collaboration_acceptance_required');
+  const permit = s.ok('accept', { candidateDigest }).receipt.acceptance;
+  const request = body(s.snapshot(), 'beginEffect', { ...effect, acceptanceId: permit.id });
+  const started = s.hub.updateCollaboration(s.id, request, ctx);
+  assert.ok(started.ok);
+  s.reopen();
+  assert.equal(s.hub.updateCollaboration(s.id, request, ctx).duplicate, true);
+  s.ok('resolveEffect', { effectKey: effect.effectKey, token: started.receipt.effect.token, status: 'occurred', evidenceDigest });
+  assert.equal(s.run('beginEffect', { ...effect, acceptanceId: permit.id }).error, 'collaboration_effect_already_registered');
+  const stale = body(s.snapshot(), 'beginEffect', { ...effect, effectKey: 'new', acceptanceId: permit.id });
+  assert.ok(s.hub.handleHumanAddTasks(s.id, [{ id: 'extra', title: 'Check new material', assignedAgent: 'qa' }], ctx).ok);
+  assert.equal(s.hub.updateCollaboration(s.id, stale, ctx).error, 'collaboration_revision_conflict');
+  assert.equal(s.snapshot().accepted, false);
+  assert.equal(s.snapshot().stale, true);
+  assert.equal(s.run('beginEffect', { ...effect, effectKey: 'new', acceptanceId: permit.id }).error, 'collaboration_scope_changed');
+});
+
+test('Q07 required business facts cannot be substituted or silently withdrawn', t => {
+  const s = fixture(t);
+  const subjectDigest = 'd'.repeat(64);
+  s.ok('configure', { ...settings(), requiredEvidence: ['sent', { kind: 'received', subjectDigest }, 'independent'] });
+  s.ok('evidence', { kind: 'sent', evidenceDigest });
+  assert.equal(s.run('evidence', { kind: 'received', subjectDigest: inputDigest, evidenceDigest }).error, 'collaboration_evidence_subject_mismatch');
+  s.ok('evidence', { kind: 'received', subjectDigest, evidenceDigest });
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_evidence_missing');
+  s.ok('evidence', { kind: 'independent', evidenceDigest });
+  const permit = s.ok('accept', { candidateDigest }).receipt.acceptance;
+  s.ok('withdrawEvidence', { kind: 'independent', evidenceDigest });
+  assert.equal(s.snapshot().accepted, false);
+  assert.equal(s.run('beginEffect', { acceptanceId: permit.id, candidateDigest, effectKey: 'mail', payloadDigest: inputDigest }).ok, false);
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_evidence_missing');
+});
+
+test('competition rejects incomparable test suites and ranks only passing candidates', t => {
+  const s = fixture(t);
+  s.ok('configure', { ...settings(), mode: 'competition', reviewers: [qa, second], suiteDigest: inputDigest });
+  const comparison = { suiteDigest: inputDigest, costMicros: 3000, quality: 9, durationMs: 1000 };
+  const winner = 'f'.repeat(64);
+  s.ok('seal', answer(qa, { comparison, candidateDigest: winner }));
+  assert.equal(s.run('seal', answer(second, { comparison: { ...comparison, suiteDigest: winner } })).error, 'collaboration_suite_mismatch');
+  s.ok('seal', answer(second, { comparison: { ...comparison, quality: 10 }, verdict: 'reject' }));
+  const revealed = s.ok('reveal').collaboration;
+  assert.equal(revealed.winner, 'qa');
+  assert.equal(revealed.candidateDigest, winner);
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_acceptance_mismatch');
+  s.ok('accept', { candidateDigest: winner });
+});
+
+test('D02 offline desktop profile requires a fresh identity-bound read-only probe and grants no write permit', t => {
+  const s = fixture(t, { getAgentProfiles: () => [
+    { id: 'dev', runtimeSource: 'desktop-agent-runtime', status: 'offline', runtimeHealth: { state: 'offline' } },
+  ] });
+  const [taskId] = s.setup(['dev']);
+  const req = claimBody(taskId, 'dev');
+  const probe = { agentId: 'dev', endpointId: req.endpointId, bindingVersion: req.bindingVersion, digest: evidenceDigest, observedAt: Date.now() };
+  assert.equal(s.run('claim', req).error, 'collaboration_candidate_unavailable');
+  assert.equal(s.run('claim', { ...req, readOnlyProbe: { ...probe, endpointId: 'wrong' } }).ok, false);
+  assert.equal(s.run('claim', { ...req, readOnlyProbe: { ...probe, observedAt: probe.observedAt - 120001 } }).ok, false);
+  const { claim } = s.ok('claim', { ...req, readOnlyProbe: probe }).receipt;
+  assert.deepEqual(claim.readOnlyProbe, probe);
+  assert.equal(claim.leaseExpiresAt, Math.min(s.snapshot().budget.deadlineAt, probe.observedAt + 120000));
+  assert.equal(s.run('beginEffect', { ...claimRef(claim), effectKey: 'write', payloadDigest: candidateDigest }).error, 'collaboration_readonly_claim');
+  assert.equal(s.hub.getDispatchPlan(s.id).dispatchedTasks.length, 0);
+  s.ok('submit', { ...claimRef(claim), candidateDigest, evidenceDigest });
+  s.ok('settle', { reservationId: claim.reservationId, status: 'spent', actual: { calls: 1 }, evidenceDigest });
+  assert.equal(s.hub.getBoard(s.id).getTask(taskId).status, 'submitted');
+  s.ok('confirmTask', { ...claimRef(claim), candidateDigest, evidenceDigest, reviewerId: 'user.local' });
+  assert.equal(s.hub.getBoard(s.id).getTask(taskId).status, 'done');
+});
+
+test('R05 prefer authorized substitute only after capacity check and positive handoff receipt', t => {
+  const s = fixture(t, { getAgentProfiles: () => ['dev','qa'].map(id => ({
+    id, roles: ['worker'], runtimeHealth: { state: 'healthy', taskCapabilities: ['analysis'] },
+  })) });
+  const { taskIds: [first, second] } = s.hub.handleHumanAddTasks(s.id, ['one', 'two'].map(id =>
+    ({ id, title: 'Read text', assignedAgent: 'dev' })), ctx);
+  s.ok('configure', { ...settings(), alternatives: { [second]: ['qa'] } });
+  s.ok('activate');
+  s.ok('claim', claimBody(first, 'dev'));
+  const request = claimBody(second, 'qa');
+  assert.equal(s.run('claim', request).error, 'collaboration_handoff_required');
+  assert.ok(s.ok('claim', { ...request, acceptanceDigest: evidenceDigest }).receipt.claim.runId);
+  assert.equal(s.hub.getBoard(s.id).getTask(second).assignedAgent, 'qa');
+});
+
+test('Q04 live artifact replacement before acceptance, publication or real approval invalidates the frozen candidate', t => {
+  const s = fixture(t), file = join(s.root, 'artifacts', 'report.md');
+  mkdirSync(join(s.root, 'artifacts'));
+  const original = '# Report\n\nInitial file.';
+  writeFileSync(file, original);
+  const candidateDigest = createHash('sha256').update(original).digest('hex');
+  const registered = s.hub.registerFinalDeliverable(s.id, {
+    idempotencyKey: 'submit', kind: 'file', artifactRef: { path: file }, workFolder: s.root, expectedFormat: 'markdown',
+  }, ctx);
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  const deliverableId = registered.finalDeliverable.deliverableId;
+  s.ok('configure', { ...settings(), candidateDigest, reviewers: [qa], deliverableId });
+  s.ok('seal', answer(qa, { candidateDigest }));
+  s.ok('reveal');
+  const approve = () => s.hub.approveFinalDeliverable(s.id, deliverableId, { idempotencyKey: 'approval' }, ctx);
+  assert.equal(approve().error, 'collaboration_acceptance_required');
+  writeFileSync(file, '# Different bytes');
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_artifact_changed');
+  writeFileSync(file, original);
+  const permit = s.ok('accept', { candidateDigest }).receipt.acceptance;
+  writeFileSync(file, '# Changed a second time');
+  assert.equal(s.snapshot().accepted, false);
+  assert.equal(s.run('beginEffect', { effectKey: 'publish', candidateDigest, payloadDigest: evidenceDigest, acceptanceId: permit.id }).ok, false);
+  assert.equal(approve().error, 'collaboration_acceptance_required');
+  assert.notEqual(s.hub.getProject(s.id).status, 'delivered');
+});

@@ -1,3 +1,4 @@
+import { inferTaskRequirements } from './task-requirements.js';
 import { randomUUID } from 'node:crypto';
 import { CollaborationError, requireFact, key, count, record, digest, fingerprint } from './collaboration-contract.js';
 import { createBudget, reserve, settle, budgetView, expandBudget } from './project-budget.js';
@@ -54,7 +55,18 @@ function claimTask(guard, state, req, now) {
   requireFact(!old || old.status === 'released', 'collaboration_release_required');
   requireFact(!unresolved(state).some(e => !e.taskId || e.taskId === task.id), 'collaboration_effect_unknown');
   const routes = state.alternatives[task.id] ?? [];
-  const planned = guard.plan(task.id, routes);
+  let readOnlyProbe = null;
+  if (Object.hasOwn(req, 'readOnlyProbe')) {
+    const probe = req.readOnlyProbe;
+    const requirements = inferTaskRequirements(task);
+    requireFact(record(probe) && probe.agentId === req.agentId && req.agentId === task.assignedAgent
+      && probe.endpointId === req.endpointId && probe.bindingVersion === req.bindingVersion
+      && !requirements.requiredCapabilities.length && !requirements.requiredOutputs.some(o => o.enforcement !== 'soft')
+      && !task.evidenceContract, 'collaboration_readonly_scope_invalid');
+    readOnlyProbe = { digest: digest(probe.digest), observedAt: count(probe.observedAt, now, now - 119999),
+      agentId: req.agentId, endpointId: req.endpointId, bindingVersion: req.bindingVersion };
+  }
+  const planned = guard.plan(task.id, routes, readOnlyProbe);
   const candidate = planned.dispatchedTasks.find(t => t.id === task.id);
   requireFact(candidate && candidate.assignedAgent === req.agentId, 'collaboration_candidate_unavailable');
   if (task.assignedAgent !== req.agentId) {
@@ -70,7 +82,8 @@ function claimTask(guard, state, req, now) {
   const claim = {
     taskId: task.id, runId: randomUUID(), endpointId: key(req.endpointId), agentId: req.agentId,
     bindingVersion: count(req.bindingVersion, Number.MAX_SAFE_INTEGER, 1), epoch: (old?.epoch ?? 0) + 1,
-    leaseExpiresAt: Math.min(now + leaseTimeoutMs, state.budget.deadlineAt),
+    leaseExpiresAt: Math.min(now + leaseTimeoutMs, state.budget.deadlineAt, readOnlyProbe ? readOnlyProbe.observedAt + 120000 : Infinity),
+    ...(readOnlyProbe ? { readOnlyProbe, readOnly: true } : {}),
     inputDigest: state.inputDigest, reservationId: key(req.reservationId), status: 'active',
     ...(req.acceptanceDigest ? { acceptanceDigest: digest(req.acceptanceDigest) } : {}),
   };
@@ -139,6 +152,7 @@ function beginEffect(guard, state, req, now) {
   if (req.taskId) {
     const claim = sameClaim(state, req);
     requireFact(current(guard, state, claim, now), 'collaboration_claim_expired');
+    requireFact(!claim.readOnly, 'collaboration_readonly_claim');
     requireFact(!unresolved(state).some(e => !e.taskId || e.taskId === claim.taskId), 'collaboration_effect_unknown');
     requireFact(!old || old.taskId === claim.taskId && old.runId !== claim.runId, 'collaboration_new_claim_required');
     effect.taskId = claim.taskId;
@@ -219,6 +233,7 @@ function apply(guard, state, req, now) {
       requireFact(!unresolved(state).some(e => !e.taskId || e.taskId === claim.taskId), 'collaboration_effect_unknown');
       const task = guard.board.getTask(claim.taskId);
       const result = { evidenceDigest: digest(req.evidenceDigest), candidateDigest: digest(req.candidateDigest) };
+      if (claim.readOnly) requireFact(result.candidateDigest === state.candidateDigest, 'collaboration_input_mismatch');
       guard.submit(task, claim, result);
       claim.status = 'submitted';
       claim.receivedAt = now;
@@ -228,7 +243,10 @@ function apply(guard, state, req, now) {
     case 'confirmTask': {
       const claim = sameClaim(state, req);
       requireFact(claim.status === 'submitted' && claim.candidateDigest === req.candidateDigest, 'collaboration_candidate_required');
-      requireFact(members(guard.project).has(key(req.reviewerId)) && claim.agentId !== req.reviewerId, 'collaboration_reviewer_invalid');
+      // Only an authenticated desktop owner can attest the review of a
+      // read-only transfer. Writable work still requires a distinct member.
+      const owner = req.reviewerId === 'user.local' && claim.readOnly && !!claim.readOnlyProbe;
+      requireFact((req.reviewerId === 'user.local' ? owner : members(guard.project).has(key(req.reviewerId))) && claim.agentId !== req.reviewerId, 'collaboration_reviewer_invalid');
       claim.confirmation = { reviewerId: req.reviewerId, evidenceDigest: digest(req.evidenceDigest), at: now };
       const result = guard.confirm(claim.taskId);
       requireFact(result.ok, result.error);
@@ -278,7 +296,7 @@ export function createProjectCollaboration({ projects, boards, create, plan, sub
   function guardFor(id) {
     const project = projects.get(id), board = boards.get(id);
     requireFact(project && board, 'project_not_found');
-    const guard = { project, board, submit, confirm: taskId => confirm(id, taskId, project.poAgent), scopeDigest: target(project, board), plan: (task, ids) => plan(id, task, ids) };
+    const guard = { project, board, submit, confirm: taskId => confirm(id, taskId, project.poAgent), scopeDigest: target(project, board), plan: (task, ids, probe) => plan(id, task, ids, probe) };
     return Object.assign(guard, reviews(guard));
   }
 
@@ -329,8 +347,11 @@ export function createProjectCollaboration({ projects, boards, create, plan, sub
         && !Object.hasOwn(req, 'actorId') && typeof req.action === 'string', 'collaboration_schema_invalid');
       const guard = guardFor(id), now = Date.now();
       const original = records.get(id) ?? blank();
+      requireFact(Number.isSafeInteger(req.expectedRevision) && req.expectedRevision >= 0, 'collaboration_revision_conflict');
       const prior = original.requests[key(req.requestId)];
-      const hash = fingerprint(req);
+      // A caller recovering a lost response may have re-read the revision.
+      // The idempotency key still identifies the same immutable operation.
+      const hash = fingerprint({ ...req, expectedRevision: undefined });
       if (prior) {
         requireFact(prior.hash === hash, 'collaboration_request_conflict');
         return { ok: true, duplicate: true, collaboration: view(guard, original, now), receipt: structuredClone(prior.receipt) };
@@ -340,6 +361,7 @@ export function createProjectCollaboration({ projects, boards, create, plan, sub
       const details = apply(guard, state, req, now);
       const receipt = { action: req.action, requestId: req.requestId, revision: ++state.revision, at: now, ...structuredClone(details) };
       state.requests[req.requestId] = { hash, receipt };
+      guard.commitWorkflow(state, original.review?.runId, now);
       records.set(id, state);
       return { ok: true, receipt: structuredClone(receipt), collaboration: view(guardFor(id), state, now) };
     });
@@ -362,10 +384,27 @@ export function createProjectCollaboration({ projects, boards, create, plan, sub
       return record ? { ...project, requiredProtocol: 'collaboration_v1', collaborationV1: record } : project;
     },
     has: id => records.has(id),
-    allowsApproval(id, deliverableId) {
+    readOnlyLeaseEnded(id, taskId) {
+      const state = records.get(id), claim = state?.claims[taskId];
+      return !!claim?.readOnly && (state.stoppedAt || claim.leaseExpiresAt <= Date.now());
+    },
+    changed(id) {
+      const state = records.get(id);
+      if (!state?.mode || !projects.has(id)) return;
+      const guard = guardFor(id);
+      const previousRunId = state.review.runId;
+      if (state.acceptance && !guard.accepted(state)) guard.invalidate(state, Date.now());
+      if (state.scopeDigest !== guard.scopeDigest || previousRunId !== state.review.runId) {
+        state.revision++;
+        guard.commitWorkflow(state, previousRunId, Date.now());
+      }
+    },
+    allowsApproval(id, deliverableId, verifiedHash) {
       const state = records.get(id);
       if (!state) return true;
-      return state.deliverableId === deliverableId && guardFor(id).accepted(state) && !unresolved(state).length;
+      return state.deliverableId === deliverableId && guardFor(id).accepted(state) && !unresolved(state).length
+        && !state.budget.overrun && Date.now() < state.budget.deadlineAt
+        && (!verifiedHash || verifiedHash === 'sha256:' + state.acceptance.candidateDigest);
     },
   };
 }

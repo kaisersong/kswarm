@@ -240,7 +240,7 @@ function normalizePersistedProjectPoAgents() {
   const agents = agentStore?.list({ includeArchived: false }) || [];
   let changed = 0;
   for (const project of hub.listProjects()) {
-    if (!project || ['closed', 'delivered'].includes(project.status)) continue;
+    if (!project || hub.hasCollaboration(project.id) || ['closed', 'delivered'].includes(project.status)) continue;
     const resolution = resolvePlanRetryPoAgent(project, agents);
     if (resolution.changed && resolution.poAgent) {
       const previousPoAgent = project.poAgent;
@@ -307,11 +307,15 @@ function log(level, msg, data = {}) {
 
 // ─── WebSocket Broadcast ──────────────────────────────────────────
 const wsClients = new Set();
+const desktopClients = new WeakSet();
+const desktopAuthorized = req => !!DESKTOP_MUTATION_TOKEN && req.headers['x-kswarm-mutation-token'] === DESKTOP_MUTATION_TOKEN;
+const publicProject = project => !hub.hasCollaboration(project.id);
+const publicEvent = event => !hub.hasCollaboration(event.projectId ?? event.project?.id ?? event.data?.projectId ?? event.workId);
 
 function broadcast(msg) {
   const data = JSON.stringify(msg);
   for (const ws of wsClients) {
-    if (ws.readyState === 1) ws.send(data);
+    if (ws.readyState === 1 && (desktopClients.has(ws) || publicEvent(msg))) ws.send(data);
   }
 }
 
@@ -1089,7 +1093,7 @@ async function runStartupRecovery({ force = false } = {}) {
   recoveryRunning = true;
   try {
     const onlineAgents = await getOnlineAgentIds();
-    await recoverProjectsIndependently({projects:hub.listProjects(),
+    await recoverProjectsIndependently({projects:hub.listProjects().filter(publicProject),
       onDeferred:(project,reason)=>log('info','Project recovery deferred to workspace owner',{projectId:project.id,reason}),
       onError:(project,error)=>log('warn','Project recovery failed',{projectId:project.id,error:String(error?.message||error)}),
       recoverProject:async(project)=>{
@@ -1788,12 +1792,12 @@ async function handleRequest(req, res) {
       return json(res, result, result.ok ? 200 : result.error === 'project_not_found' ? 404 : 409);
     }
     const scopedProject = path.match(/^\/projects\/([^/]+)(?:\/|$)/);
-    if (scopedProject && hub.hasCollaboration(scopedProject[1]) && req.method !== 'GET') {
+    if (scopedProject && hub.hasCollaboration(scopedProject[1])) {
       if (!DESKTOP_MUTATION_TOKEN || req.headers['x-kswarm-mutation-token'] !== DESKTOP_MUTATION_TOKEN) {
         return json(res, { ok: false, error: 'mutation_credential_required' }, 401);
       }
       // Legacy planning routes may auto-start workers before calling the hub.
-      if (!/^\/projects\/[^/]+\/(?:tasks\/human|final-deliverables(?:\/[^/]+\/approve)?|review-conditions\/[^/]+\/(?:resolve|evidence))$/.test(path)) {
+      if (req.method !== 'GET' && !/^\/projects\/[^/]+\/(?:tasks\/human|final-deliverables(?:\/[^/]+\/approve)?|review-conditions\/[^/]+\/(?:resolve|evidence))$/.test(path)) {
         return json(res, { ok: false, error: 'collaboration_authority_required' }, 409);
       }
     }
@@ -1958,7 +1962,7 @@ async function handleRequest(req, res) {
 
     // ── Projects list ──
     if (path === '/projects' && req.method === 'GET') {
-      const projects = hub.listProjects().map(p => {
+      const projects = hub.listProjects().filter(p => desktopAuthorized(req) || publicProject(p)).map(p => {
         const board = hub.getBoard(p.id);
         const tasks = board ? board.getAllTasks() : [];
         const done = tasks.filter(t => t.status === 'done').length;
@@ -3564,7 +3568,7 @@ async function handleRequest(req, res) {
     // ── Human identity / actions ──
     if (path === '/human/actions' && req.method === 'GET') {
       const projectId = url.searchParams.get('projectId');
-      const actions = hub.getHumanActions(projectId || undefined);
+      const actions = hub.getHumanActions(projectId || undefined).filter(a => desktopAuthorized(req) || publicEvent(a));
       return json(res, { actions });
     }
 
@@ -3582,7 +3586,7 @@ async function handleRequest(req, res) {
     // ── Logs ──
     if (path === '/logs' && req.method === 'GET') {
       const limit = Number(url.searchParams.get('limit') || 100);
-      return json(res, { logs: systemLogs.slice(-limit) });
+      return json(res, { logs: systemLogs.filter(e => desktopAuthorized(req) || publicEvent(e)).slice(-limit) });
     }
 
     // ── Spawn Worker (from Web UI) — legacy, kept for backward compat ──
@@ -3931,14 +3935,15 @@ function failStopOnPersistenceCommit() {
 const server = http.createServer(handleRequest);
 const wss = new WebSocketServer({ server });
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   wsClients.add(ws);
+  if (desktopAuthorized(req)) desktopClients.add(ws);
   ws.send(JSON.stringify({
     type: 'init',
-    projects: hub.listProjects(),
+    projects: hub.listProjects().filter(p => desktopClients.has(ws) || publicProject(p)),
     agents: agentStore.list().map(a => agentStore.redact(a)),
     brokerConnected,
-    logs: systemLogs.slice(-50),
+    logs: systemLogs.filter(e => desktopClients.has(ws) || publicEvent(e)).slice(-50),
   }));
   ws.on('close', () => wsClients.delete(ws));
 });
@@ -3981,7 +3986,7 @@ function startWatchdog() {
   if (watchdogStarted) return;
   watchdogStarted = true;
   watchdog = createWatchdog({
-    listProjects: () => hub.listProjects(),
+    listProjects: () => hub.listProjects().filter(publicProject),
     getBoard: (id) => hub.getBoard(id),
     onTimeout: (projectId, task, action) => {
       log('warn', `Watchdog: task ${task.id} timed out in project ${projectId}`, action);
@@ -3998,7 +4003,7 @@ function startWatchdog() {
 }
 
 function runStalledRunWatchdog() {
-  for (const project of hub.listProjects()) {
+  for (const project of hub.listProjects().filter(publicProject)) {
     if (project.status === 'closed' || project.status === 'delivered') continue;
     const board = hub.getBoard(project.id);
     if (!board) continue;
