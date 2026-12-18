@@ -95,6 +95,7 @@ const XIAOK_DESKTOP_HOST_PARTICIPANT_ID = 'xiaok-desktop';
 const MAX_SUSPEND_MS = 300_000;
 const SERVICE_FEATURES = [
   'dynamic_workflows',
+  'project_collaboration_v1',
   'workflow_proposals',
   'workflow_progress_batch',
   'workflow_task_strategy',
@@ -1762,6 +1763,39 @@ async function handleRequest(req, res) {
     // ── Health ──
     if (path === '/health' && req.method === 'GET') {
       return json(res, { ok: true, brokerConnected, projects: hub.listProjects().length, features: SERVICE_FEATURES, workflowCapabilities: WORKFLOW_CAPABILITIES, service: activityServiceIdentity(), roomEventOutbox: hub.getRoomEventOutboxHealth(), ...hub.getWorkspaceProtocolBaseline() });
+    }
+
+    const collaborationRoute = path.match(/^\/projects\/([^/]+)\/collaboration$/);
+    if (collaborationRoute || path === '/projects/collaboration') {
+      if (!DESKTOP_MUTATION_TOKEN || req.headers['x-kswarm-mutation-token'] !== DESKTOP_MUTATION_TOKEN) {
+        return json(res, { ok: false, error: 'mutation_credential_required' }, 401);
+      }
+      if (hub.getPersistenceHealth().status === 'failed') return json(res, { ok: false, error: 'collaboration_unavailable' }, 503);
+      const projectId = collaborationRoute ? decodeURIComponent(collaborationRoute[1]) : null;
+      if (req.method === 'GET' && projectId) {
+        const result = hub.getCollaboration(projectId);
+        return json(res, result, result.ok ? 200 : 404);
+      }
+      if (req.method !== 'POST') return json(res, { ok: false, error: 'method_not_allowed' }, 405);
+      const context = resolveDesktopMutationContext(req);
+      if (!context.ok) return json(res, { ok: false, error: context.error }, context.status);
+      let input;
+      try { input = await parseBody(req); }
+      catch { return json(res, { ok: false, error: 'invalid_json' }, 400); }
+      const result = projectId
+        ? hub.updateCollaboration(projectId, input, context.requestContext)
+        : hub.createCollaborationProject(input, context.requestContext);
+      return json(res, result, result.ok ? 200 : result.error === 'project_not_found' ? 404 : 409);
+    }
+    const scopedProject = path.match(/^\/projects\/([^/]+)(?:\/|$)/);
+    if (scopedProject && hub.hasCollaboration(scopedProject[1]) && req.method !== 'GET') {
+      if (!DESKTOP_MUTATION_TOKEN || req.headers['x-kswarm-mutation-token'] !== DESKTOP_MUTATION_TOKEN) {
+        return json(res, { ok: false, error: 'mutation_credential_required' }, 401);
+      }
+      // Legacy planning routes may auto-start workers before calling the hub.
+      if (!/^\/projects\/[^/]+\/(?:tasks\/human|final-deliverables(?:\/[^/]+\/approve)?|review-conditions\/[^/]+\/(?:resolve|evidence))$/.test(path)) {
+        return json(res, { ok: false, error: 'collaboration_authority_required' }, 409);
+      }
     }
 
     const outboxRetryRoute = path.match(/^\/projects\/([^/]+)\/room-event-outbox\/retry$/);

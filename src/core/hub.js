@@ -12,6 +12,9 @@
  * - 即使所有任务 done，项目仍是 active 直到 Human 关闭
  */
 
+import { createProjectCollaboration, collaborationProjectId } from './project-collaboration.js';
+import { requireFact } from './collaboration-contract.js';
+import { reviewAuthority } from './collaboration-review.js';
 import { createTaskBoard, restoreTaskBoard } from './task-board.js';
 import { projectActivitySnapshot, createProjectActivityCandidate, ProjectActivityReservations, activityMutationCriticalBudget, PROJECT_ACTIVITY_FIELDS, readProjectActivity } from './project-activity.js';
 import { createHash } from 'node:crypto';
@@ -114,6 +117,36 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   const finalDeliverables = new Map();
   const reviewGateDecisions = new Map();
   const reviewConditions = new Map();
+  const collaboration = createProjectCollaboration({
+    projects, boards,
+    create: input => createProjectValidated(input, null, null),
+    plan: (id, taskId, alternatives) => buildDispatchPlan(id, { taskId, alternatives }),
+    confirm: handleMarkDone,
+    submit: (task, claim, result) => {
+      // This path accepts digests only, never an arbitrary path from a remote
+      // worker. Artifact-bearing contracts require the existing artifact gate.
+      requireFact(validateSubmittedDeliverables(task, result).ok && !task.evidenceContract,
+        'collaboration_artifact_gate_required');
+      const board = boards.get(task.projectId);
+      requireFact(board && task.status === 'dispatched', 'collaboration_task_not_dispatched');
+      for (const status of ['accepted', 'in_progress', 'submitted']) {
+        const transition = board.transition(task.id, status, { runId: claim.runId, ...(status === 'submitted' ? { result } : {}) });
+        requireFact(transition.ok, transition.error);
+      }
+    },
+    reviews: guard => reviewAuthority(guard, { workflowRuns, finalDeliverables, reviewConditions }),
+  });
+  function changeCollaboration(id, action, creation = false) {
+    const scope = { type: 'project', projectId: id };
+    return withActivityBudget(creation ? 'createProject' : 'serverProjectState', scope, () => {
+      const result = action();
+      if (result.ok && !result.duplicate) {
+        if (!creation) eventLog.emit('collaboration.updated', { projectId: id, action: result.receipt.action, revision: result.receipt.revision });
+        persistState(scope);
+      }
+      return result;
+    });
+  }
   const eventLog = createEventLog({ logDir: eventLogDir, silent });
   const activityContext = new AsyncLocalStorage();
   const activityReservations = new ProjectActivityReservations();
@@ -261,7 +294,8 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   if (persistence) {
     const saved = persistence.load();
     if (saved && saved.projects) {
-      for (const p of saved.projects) {
+      for (const savedProject of saved.projects) {
+        const p = collaboration.restore(savedProject);
         if (p.requiredProtocol && p.requiredProtocol !== 'room_workspace_v1') {
           persistence.close?.();
           throw new Error(`workspace_protocol_unsupported:${p.requiredProtocol}`);
@@ -299,7 +333,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
 
   function buildFullState(activityCandidates = new Map()) {
     return {
-      projects: [...projects.values()].map(project => activityCandidates.get(project.id) ?? project),
+      projects: [...projects.values()].map(project => collaboration.serialize(activityCandidates.get(project.id) ?? project)),
       boards: [...boards.entries()].map(([projectId, board]) => ({
         projectId,
         tasks: board.getAllTasks(),
@@ -324,7 +358,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     const inScope = (projectId) => scope.type === 'full' || projectId === scope.projectId;
     const entities = [];
     for (const p of projects.values()) {
-      if (inScope(p.id)) entities.push({ collection: 'project', key: p.id, projectId: p.id, value: activityCandidates.get(p.id) ?? p });
+      if (inScope(p.id)) entities.push({ collection: 'project', key: p.id, projectId: p.id, value: collaboration.serialize(activityCandidates.get(p.id) ?? p) });
     }
     for (const [projectId, board] of boards.entries()) {
       if (inScope(projectId)) entities.push({ collection: 'board', key: projectId, projectId, value: { projectId, tasks: board.getAllTasks() } });
@@ -472,7 +506,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
     });
   }
 
-  function buildDispatchPlan(projectId) {
+  function buildDispatchPlan(projectId, claim = null) {
     const board = boards.get(projectId);
     if (!board) return null;
     const project = projects.get(projectId);
@@ -499,6 +533,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
       tasks,
       allActiveTasks: getActiveTasksAcrossLiveProjects(),
       agentProfiles: getProjectAgentProfiles(project),
+      ...(claim ? { claim } : {}),
       agentConcurrency: typeof runtimeInstanceAllocator?.getAgentConcurrency === 'function'
         ? runtimeInstanceAllocator.getAgentConcurrency()
         : {},
@@ -1659,6 +1694,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
   }
 
   function handleRequestDispatch(projectId, fromAgent, options = {}) {
+    if (collaboration.has(projectId)) return { ok: false, error: 'collaboration_claim_required' };
     const project = projects.get(projectId);
     if (!project) return { ok: false, error: 'project_not_found' };
     if (project.requiredProtocol === 'room_workspace_v1' && !verifiedWorkspaceCalls.has(options)) return {ok:false,error:'workspace_claim_required'};
@@ -2460,6 +2496,7 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
       const decision = selectReviewGateDecisionForDeliverable(projectId, deliverableId);
       return { ok: true, finalDeliverable, reviewGateDecision: decision, idempotent: true };
     }
+    if (!collaboration.allowsApproval(projectId, deliverableId)) return { ok: false, error: 'collaboration_acceptance_required' };
     if (project.planRevisionRequired) {
       return {
         ok: false,
@@ -6272,6 +6309,13 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
       assertPersistenceHealthy();
       if (name === 'createProject' && args[0] && !args[0].id) args[0] = { ...args[0], id: createProjectInstanceId() };
       const admittedScope = resolveMutationScope(name, args, persistenceLookups);
+      const targetId = name === 'submitTaskResult' ? args[0]?.projectId : admittedScope.projectId;
+      // Guard every pre-existing route (including recovery and script APIs)
+      // before it can replace a fenced run or publish a late sealed result.
+      if (collaboration.has(targetId) && !['handleHumanAddTasks', 'approveFinalDeliverable',
+        'registerFinalDeliverable', 'resolveReviewConditionEntry', 'submitReviewConditionEvidence'].includes(name)) {
+        return { ok: false, error: 'collaboration_authority_required' };
+      }
       const context = { events: [], consumed: new Map(), active: true, reservations: new Map() };
       const release = () => { context.active = false; for (const reservation of context.reservations.values()) reservation.release(); };
       if (persistence) {
@@ -6309,6 +6353,10 @@ export function createHub({ bridge, eventLogDir, silent = false, dataDir, projec
 
   return {
     ...persisted,
+    createCollaborationProject: (body, ctx) => changeCollaboration(collaborationProjectId(body), () => collaboration.provision(body, ctx), true),
+    updateCollaboration: (id, req, ctx) => changeCollaboration(id, () => collaboration.update(id, req, ctx)),
+    getCollaboration: collaboration.get,
+    hasCollaboration: collaboration.has,
     getProject,
     mutateProjectState(projectId, action) {
       if (!projects.has(projectId)) throw new Error('project_not_found');
