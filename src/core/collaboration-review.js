@@ -112,7 +112,7 @@ function seal(state, req) {
     requireFact(record(comparison), 'collaboration_comparison_required');
     item.comparison = {
       suiteDigest: digest(comparison.suiteDigest),
-      quality: count(comparison.quality, 1000000), costMicros: count(comparison.costMicros), durationMs: count(comparison.durationMs),
+      quality: count(comparison.quality, 1000000), costMicros: comparison.costMicros === null ? null : count(comparison.costMicros), durationMs: count(comparison.durationMs),
     };
     const previous = Object.values(round.ballots)[0];
     requireFact(!previous || item.comparison.suiteDigest === previous.comparison.suiteDigest, 'collaboration_suite_mismatch');
@@ -128,8 +128,10 @@ function reveal(state) {
   const { valid, selected } = quorum(state);
   if (state.mode === 'competition') {
     const candidates = valid.filter(entry => entry.verdict === 'pass' && !entry.issues.some(i => i.critical));
+    const comparableCosts = candidates.every(item => Number.isSafeInteger(item.comparison.costMicros));
     candidates.sort((a, b) => b.comparison.quality - a.comparison.quality
-      || a.comparison.costMicros - b.comparison.costMicros || a.comparison.durationMs - b.comparison.durationMs
+      || (comparableCosts ? a.comparison.costMicros - b.comparison.costMicros : 0)
+      || a.comparison.durationMs - b.comparison.durationMs
       || a.candidateDigest.localeCompare(b.candidateDigest));
     if (candidates[0]) {
       round.winner = candidates[0].agentId;

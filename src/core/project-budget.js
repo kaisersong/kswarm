@@ -13,9 +13,18 @@ export function createBudget(input, now) {
   const limits = amounts(input.limits);
   requireFact(limits.calls > 0, 'budget_calls_required');
   const final = amounts(input.final ?? {}, limits);
+  let tariff;
+  if (Object.hasOwn(limits, 'costMicros')) {
+    requireFact(record(input.tariff) && limits.inputTokens > 0 && limits.outputTokens > 0, 'budget_tariff_required');
+    tariff = {
+      version: digest(input.tariff.version),
+      inputPerMillion: count(input.tariff.inputPerMillion, 10 ** 12),
+      outputPerMillion: count(input.tariff.outputPerMillion, 10 ** 12),
+    };
+  }
   for (const k of Object.keys(limits)) requireFact(final[k] <= limits[k], 'budget_final_exceeds_limit');
   return {
-    limits, final, concurrency: count(input.concurrency, 1024, 1),
+    limits, final, ...(tariff ? { tariff } : {}), concurrency: count(input.concurrency, 1024, 1),
     deadlineAt: count(input.deadlineAt, Number.MAX_SAFE_INTEGER, now + 1),
     maxRecoveries: count(input.maxRecoveries ?? 2, 20), recoveries: 0,
     reservations: {}, overrun: false,
@@ -27,6 +36,7 @@ export function budgetView(budget) {
   const zero = () => Object.fromEntries(Object.keys(budget.limits).map(k => [k, 0]));
   const spent = zero(), pending = zero(), frozen = zero();
   const held = { ...budget.final };
+  const excess = zero();
   let occupied = 0;
   for (const r of Object.values(reservations)) {
     if (r.status === 'absent') continue;
@@ -35,6 +45,7 @@ export function budgetView(budget) {
     for (const k of Object.keys(budget.limits)) {
       const amount = r.status === 'spent' ? r.actual[k] : r.amount[k];
       target[k] += amount;
+      if (r.status === 'spent') excess[k] += Math.max(0, amount - r.amount[k]);
       if (r.purpose === 'final') held[k] = Math.max(0, held[k] - amount);
     }
   }
@@ -42,7 +53,7 @@ export function budgetView(budget) {
   for (const [k, limit] of Object.entries(budget.limits)) {
     available[k] = limit - spent[k] - pending[k] - frozen[k] - held[k];
   }
-  return { ...summary, spent, pending, frozen, held, available, occupied };
+  return { ...summary, spent, pending, frozen, held, available, occupied, excess };
 }
 
 export function reserve(budget, request, now) {
@@ -52,6 +63,16 @@ export function reserve(budget, request, now) {
   requireFact(['work', 'final'].includes(request.purpose), 'budget_purpose_required');
   const amount = amounts(request.amount, budget.limits);
   requireFact(Object.values(amount).some(n => n > 0), 'budget_empty');
+  if (amount.calls && Object.hasOwn(budget.limits, 'costMicros')) {
+    const price = budget.tariff;
+    requireFact(price && request.tariffVersion === price.version, 'budget_tariff_changed');
+    requireFact(amount.inputTokens > 0 && amount.outputTokens > 0, 'budget_token_bound_required');
+    // Round up per call so splitting a batch cannot understate the reservation.
+    const total = BigInt(amount.inputTokens) * BigInt(price.inputPerMillion)
+      + BigInt(amount.outputTokens) * BigInt(price.outputPerMillion);
+    const upper = (total + 999999n) / 1000000n + BigInt(amount.calls - 1);
+    requireFact(BigInt(amount.costMicros) >= upper, 'budget_quote_insufficient');
+  }
   const { available, held, occupied } = budgetView(budget);
   requireFact(occupied < budget.concurrency, 'budget_capacity');
   for (const [k, n] of Object.entries(amount)) {
@@ -82,6 +103,7 @@ export function settle(budget, request, now) {
 
 export function expandBudget(budget, request, now) {
   const next = createBudget(request.budget, now);
+  requireFact(JSON.stringify(next.tariff) === JSON.stringify(budget.tariff), 'budget_tariff_changed');
   requireFact(!budget.overrun && next.deadlineAt >= budget.deadlineAt
     && next.concurrency >= budget.concurrency && next.maxRecoveries >= budget.maxRecoveries
     && Object.keys(next.limits).length === Object.keys(budget.limits).length

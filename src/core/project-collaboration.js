@@ -6,7 +6,7 @@ import { createBudget, reserve, settle, budgetView, expandBudget } from './proje
 const terminal = project => ['closed', 'delivered'].includes(project.status);
 const unresolved = state => Object.values(state.effects).filter(e => ['unknown', 'pending'].includes(e.status));
 const members = project => new Set([project.poAgent, ...project.members]);
-const auditActions = new Set(['stop', 'settle', 'resolveEffect', 'release', 'endWait']);
+const auditActions = new Set(['stop', 'settle', 'resolveEffect', 'release', 'endWait', 'withdrawEvidence']);
 const trusted = context => context?.requestSource === 'user' && context.transport === 'desktop_ipc';
 
 function safe(fn) {

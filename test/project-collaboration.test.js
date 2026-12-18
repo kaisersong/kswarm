@@ -275,6 +275,21 @@ test('Q04/Q05/Q06 single-seat division acceptance binds digest, actual effect pe
   assert.equal(s.run('beginEffect', { ...effect, effectKey: 'new', acceptanceId: permit.id }).error, 'collaboration_scope_changed');
 });
 
+test('Q06 withdrawal after stop only invalidates the matching proof and cannot restart work', t => {
+  const s = fixture(t);
+  s.ok('configure', { ...settings(), requiredEvidence: ['outcomes'] });
+  s.ok('evidence', { kind: 'outcomes', evidenceDigest });
+  s.ok('accept', { candidateDigest });
+  s.ok('stop');
+  s.reopen();
+  assert.equal(s.run('withdrawEvidence', { kind: 'outcomes', evidenceDigest: inputDigest }).error, 'collaboration_evidence_missing');
+  s.ok('withdrawEvidence', { kind: 'outcomes', evidenceDigest });
+  s.reopen();
+  assert.equal(s.snapshot().accepted, false);
+  assert.equal(s.snapshot().evidence.length, 0);
+  assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_stopped');
+});
+
 test('Q07 required business facts cannot be substituted or silently withdrawn', t => {
   const s = fixture(t);
   const subjectDigest = 'd'.repeat(64);
@@ -289,6 +304,43 @@ test('Q07 required business facts cannot be substituted or silently withdrawn', 
   assert.equal(s.snapshot().accepted, false);
   assert.equal(s.run('beginEffect', { acceptanceId: permit.id, candidateDigest, effectKey: 'mail', payloadDigest: inputDigest }).ok, false);
   assert.equal(s.run('accept', { candidateDigest }).error, 'collaboration_evidence_missing');
+});
+
+test('A04 locked quote, missing price and delayed overrun across restart', t => {
+  const s = fixture(t);
+  const metered = { ...budget(), limits: { calls: 20, inputTokens: 5000, outputTokens: 2000, costMicros: 6000 } };
+  const terms = { version: inputDigest, inputPerMillion: 1000000, outputPerMillion: 2000000 };
+  assert.equal(s.run('configure', { ...settings(), budget: metered }).error, 'budget_tariff_required');
+  s.ok('configure', { ...settings(), budget: { ...metered, tariff: terms } });
+  const amount = { calls: 1, inputTokens: 2000, outputTokens: 500, costMicros: 3000 };
+  const reserve = { reservationId: 'r1', purpose: 'work', tariffVersion: inputDigest, amount };
+  assert.equal(s.run('reserve', { ...reserve, tariffVersion: evidenceDigest }).error, 'budget_tariff_changed');
+  assert.equal(s.run('reserve', { ...reserve, amount: { calls: 1 } }).error, 'budget_token_bound_required');
+  assert.equal(s.run('reserve', { ...reserve, amount: { ...amount, costMicros: 2999 } }).error, 'budget_quote_insufficient');
+  assert.equal(s.run('reserve', { ...reserve, amount: { ...amount, costMicros: 6001 } }).error, 'budget_insufficient');
+  s.ok('reserve', reserve);
+  s.ok('settle', { reservationId: 'r1', status: 'unknown', evidenceDigest });
+  s.reopen();
+  assert.equal(s.snapshot().budget.frozen.costMicros, 3000);
+  const late = body(s.snapshot(), 'settle', {
+    reservationId: 'r1', status: 'spent', actual: { ...amount, costMicros: 3150 }, evidenceDigest,
+  });
+  assert.ok(s.hub.updateCollaboration(s.id, late, ctx).ok);
+  s.reopen();
+  assert.ok(s.hub.updateCollaboration(s.id, late, ctx).duplicate);
+  assert.equal(s.snapshot().budget.excess.costMicros, 150);
+  assert.equal(s.snapshot().budget.spent.costMicros, 3150);
+  assert.equal(s.snapshot().budget.frozen.costMicros, 0);
+  assert.equal(s.run('reserve', { ...reserve, reservationId: 'r2' }).error, 'budget_closed');
+});
+
+test('competition does not rank missing cost as a free candidate', t => {
+  const s = fixture(t);
+  s.ok('configure', { ...settings(), mode: 'competition', reviewers: [qa, second], suiteDigest: inputDigest });
+  const comparison = { suiteDigest: inputDigest, costMicros: null, quality: 9, durationMs: 1000 };
+  s.ok('seal', answer(qa, { comparison, candidateDigest: 'f'.repeat(64) }));
+  s.ok('seal', answer(second, { comparison: { ...comparison, costMicros: 3000, durationMs: 500 } }));
+  assert.equal(s.ok('reveal').collaboration.winner, second.agentId);
 });
 
 test('competition rejects incomparable test suites and ranks only passing candidates', t => {
