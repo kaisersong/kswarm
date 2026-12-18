@@ -16,6 +16,7 @@ export function planDispatch({
   consumedArtifactIdsByDependencyTaskId = {},
   currentGateFactsByTaskId = {},
   schemaV2 = false,
+  claim = null,
 } = {}) {
   const taskMap = new Map(tasks.map(task => [task.id, task]));
   const shouldCheckCapabilities = hasAgentProfiles(agentProfiles);
@@ -30,6 +31,7 @@ export function planDispatch({
   const blocked = [];
 
   for (const task of tasks) {
+    if (claim && task.id !== claim.taskId) continue;
     if (!isDispatchCandidate(task) || task.isCompositeParent) continue;
 
     const taskConsumedArtifactIds = Object.prototype.hasOwnProperty.call(consumedArtifactIdsByTaskId, task.id)
@@ -58,7 +60,8 @@ export function planDispatch({
       skipped.push({ taskId: task.id, reason: 'unassigned_task' });
       continue;
     }
-    if (isAgentAtCapacity(task.assignedAgent, activeCounts, agentConcurrency)) {
+    const preferredBusy = isAgentAtCapacity(task.assignedAgent, activeCounts, agentConcurrency);
+    if (preferredBusy && !(claim?.alternatives.length && shouldCheckCapabilities)) {
       skipped.push({
         taskId: task.id,
         reason: getAgentLimit(task.assignedAgent, agentConcurrency) > 1 ? 'xiaok_capacity_full' : 'agent_busy',
@@ -67,7 +70,9 @@ export function planDispatch({
       continue;
     }
     if (shouldCheckCapabilities) {
-      const availableAgents = listAgentProfiles(agentProfiles).filter(agent => !isAgentAtCapacity(agent.id, activeCounts, agentConcurrency));
+      const availableAgents = listAgentProfiles(agentProfiles).filter(agent =>
+        (!claim || agent.id === task.assignedAgent || claim.alternatives.includes(agent.id))
+        && !isAgentAtCapacity(agent.id, activeCounts, agentConcurrency));
       const route = planTaskRoute({ task, agents: availableAgents, now });
       if (!route.ok) {
         skipped.push({ taskId: task.id, reason: route.reason, agent: task.assignedAgent });
